@@ -1,0 +1,219 @@
+"""Train the Transformer translator.
+
+Sanity check first (milestone 2). A correct model should memorise a small
+set almost perfectly; if it can't, there is a bug, not a data problem:
+
+    python train.py --overfit 1000
+
+Full training on all ~46k pairs, Mandarin -> English:
+
+    python train.py
+
+Other directions: --direction en-zh, or --direction both for one model that
+translates both ways (selected by the <2en>/<2zh> tag on the source).
+
+The best checkpoint (lowest dev loss) is saved to <out-dir>/best.pt; use it
+with translate.py.
+"""
+
+import os
+
+# Use the CPU for any operation the Mac GPU (MPS) backend doesn't support yet.
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+
+import sentencepiece as spm
+import torch
+import torch.nn.functional as F
+
+from nmt.data import DIRECTIONS, PAD, Example, collate, load_examples, make_batches
+from nmt.model import Transformer, greedy_decode
+
+
+def pick_device(name: str) -> torch.device:
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def learning_rate(step: int, peak: float, warmup: int) -> float:
+    """Linear warm-up to `peak`, then decay with 1/sqrt(step).
+
+    Warm-up matters for Transformers: early on, Adam's statistics are poor
+    and large steps can wreck the attention layers before they learn anything.
+    """
+    step = max(step, 1)
+    return peak * min(step / warmup, math.sqrt(warmup / step))
+
+
+def run_epoch(model, examples, batches, device, label_smoothing, optimizer=None, schedule=None, clip=1.0):
+    """One pass over `batches`. Trains if an optimizer is given, otherwise just
+    evaluates. Returns (loss per target token, next-token accuracy)."""
+    training = optimizer is not None
+    model.train(training)
+    total_loss, total_correct, total_tokens = 0.0, 0, 0
+    with torch.set_grad_enabled(training):
+        for indices in batches:
+            src, tgt = (t.to(device) for t in collate(examples, indices))
+            tgt_in, labels = tgt[:, :-1], tgt[:, 1:]  # teacher forcing: predict token t+1 from tokens <= t
+            logits = model(src, tgt_in)
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.shape[-1]),
+                labels.reshape(-1),
+                ignore_index=PAD,
+                label_smoothing=label_smoothing,
+                reduction="sum",
+            )
+            n_tokens = (labels != PAD).sum().item()
+
+            if training:
+                for group in optimizer.param_groups:
+                    group["lr"] = schedule()
+                optimizer.zero_grad(set_to_none=True)
+                (loss / n_tokens).backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+                optimizer.step()
+
+            total_loss += loss.item()
+            total_correct += ((logits.argmax(-1) == labels) & (labels != PAD)).sum().item()
+            total_tokens += n_tokens
+    return total_loss / total_tokens, total_correct / total_tokens
+
+
+def translate_examples(model, sp, examples: list[Example], device, batch_size=64) -> list[str]:
+    outputs = []
+    for start in range(0, len(examples), batch_size):
+        chunk = examples[start : start + batch_size]
+        src, _ = collate(chunk, list(range(len(chunk))))
+        outputs.extend(sp.decode(ids) for ids in greedy_decode(model, src.to(device)))
+    return outputs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--direction", choices=DIRECTIONS, default="zh-en")
+    parser.add_argument("--overfit", type=int, metavar="N", help="sanity check: train and evaluate on the first N training pairs only")
+    parser.add_argument("--data-dir", type=Path, default=Path("data/clean"))
+    parser.add_argument("--tokenizer", type=Path, default=Path("models/tokenizer/spm.model"))
+    parser.add_argument("--out-dir", type=Path, help="default: models/<direction> (or models/overfit-<direction>)")
+    # Model size. Defaults give ~7M parameters: right for 46k sentence pairs.
+    parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--layers", type=int, default=3, help="encoder layers, and the same number of decoder layers")
+    parser.add_argument("--d-ff", type=int, default=1024)
+    parser.add_argument("--dropout", type=float, help="default 0.1 (0 with --overfit)")
+    # Training.
+    parser.add_argument("--epochs", type=int, help="maximum epochs; default 50 (200 with --overfit)")
+    parser.add_argument("--patience", type=int, default=5, help="stop after this many epochs without dev improvement")
+    parser.add_argument("--max-tokens", type=int, default=4096, help="tokens per batch (lower it if you run out of memory)")
+    parser.add_argument("--lr", type=float, default=1e-3, help="peak learning rate")
+    parser.add_argument("--warmup", type=int, help="warm-up steps; default 1000 (100 with --overfit)")
+    parser.add_argument("--label-smoothing", type=float, help="default 0.1 (0 with --overfit)")
+    parser.add_argument("--max-len", type=int, default=128, help="skip pairs longer than this many tokens")
+    parser.add_argument("--device", default="auto", help="auto, mps, cuda or cpu")
+    parser.add_argument("--seed", type=int, default=1234)
+    args = parser.parse_args()
+
+    # Memorising needs no regularisation, and a much shorter warm-up.
+    overfit = args.overfit is not None
+    args.dropout = args.dropout if args.dropout is not None else (0.0 if overfit else 0.1)
+    args.label_smoothing = args.label_smoothing if args.label_smoothing is not None else (0.0 if overfit else 0.1)
+    args.epochs = args.epochs or (200 if overfit else 50)
+    args.warmup = args.warmup or (100 if overfit else 1000)
+    args.out_dir = args.out_dir or Path("models") / (f"overfit-{args.direction}" if overfit else args.direction)
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    device = pick_device(args.device)
+    sp = spm.SentencePieceProcessor(model_file=str(args.tokenizer))
+
+    train = load_examples(sp, args.data_dir, "train", args.direction, args.max_len, limit=args.overfit)
+    # In overfit mode we measure memorisation, so "dev" is the training set itself.
+    dev = train if overfit else load_examples(sp, args.data_dir, "dev", args.direction, args.max_len)
+    dev_batches = make_batches(dev, args.max_tokens)
+    samples = dev[:: max(1, len(dev) // 4)][:4]
+
+    model = Transformer(
+        vocab_size=sp.get_piece_size(),
+        d_model=args.d_model,
+        n_heads=args.heads,
+        n_layers=args.layers,
+        d_ff=args.d_ff,
+        dropout=args.dropout,
+        max_len=max(256, args.max_len * 2),
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, betas=(0.9, 0.98), eps=1e-9)
+    step = 0
+
+    def schedule() -> float:
+        nonlocal step
+        step += 1
+        return learning_rate(step, args.lr, args.warmup)
+
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"device: {device} | direction: {args.direction} | train pairs: {len(train):,} | dev pairs: {len(dev):,}")
+    print(f"model: {n_params / 1e6:.1f}M parameters | checkpoints -> {args.out_dir}/")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    best_dev, bad_epochs, history = float("inf"), 0, []
+    for epoch in range(1, args.epochs + 1):
+        start = time.time()
+        train_batches = make_batches(train, args.max_tokens, rng)
+        train_loss, train_acc = run_epoch(model, train, train_batches, device, args.label_smoothing, optimizer, schedule)
+        # Dev loss without label smoothing, so exp(loss) is a true perplexity.
+        dev_loss, dev_acc = run_epoch(model, dev, dev_batches, device, label_smoothing=0.0)
+        elapsed = time.time() - start
+
+        improved = dev_loss < best_dev
+        print(
+            f"epoch {epoch:3d} | train loss {train_loss:.3f} acc {train_acc:.1%} | "
+            f"dev loss {dev_loss:.3f} ppl {math.exp(dev_loss):6.2f} acc {dev_acc:.1%} | "
+            f"lr {optimizer.param_groups[0]['lr']:.2e} | {elapsed:.0f}s{' *' if improved else ''}"
+        )
+        history.append(dict(epoch=epoch, step=step, train_loss=train_loss, dev_loss=dev_loss, dev_acc=dev_acc, seconds=elapsed))
+
+        if improved:
+            best_dev, bad_epochs = dev_loss, 0
+            torch.save(
+                {"model": model.state_dict(), "config": model.config, "direction": args.direction, "tokenizer": str(args.tokenizer), "epoch": epoch, "dev_loss": dev_loss},
+                args.out_dir / "best.pt",
+            )
+        else:
+            bad_epochs += 1
+
+        # Show a few translations every few epochs to see quality change.
+        if epoch == 1 or epoch % (20 if overfit else 5) == 0 or (not overfit and bad_epochs >= args.patience):
+            for ex, hyp in zip(samples, translate_examples(model, sp, samples, device)):
+                print(f"    src: {ex.src_text}\n    ref: {ex.tgt_text}\n    out: {hyp}")
+
+        if overfit and train_acc > 0.995:
+            print("Training accuracy above 99.5%, stopping.")
+            break
+        if not overfit and bad_epochs >= args.patience:
+            print(f"No dev improvement for {args.patience} epochs, stopping.")
+            break
+
+    (args.out_dir / "history.json").write_text(json.dumps(history, indent=2))
+
+    if overfit:
+        outputs = translate_examples(model, sp, train, device)
+        exact = sum(out == ex.tgt_text for out, ex in zip(outputs, train)) / len(train)
+        print(f"\nOverfit check: {exact:.1%} of the {len(train)} training pairs are reproduced exactly by greedy decoding.")
+        print("PASS: the model can learn. Next: python train.py" if exact > 0.9 else "FAIL: a correct model should memorise this; look for a bug.")
+    else:
+        print(f"\nBest dev loss {best_dev:.3f} (perplexity {math.exp(best_dev):.2f}). Try it: python translate.py --model {args.out_dir}/best.pt")
+
+
+if __name__ == "__main__":
+    main()

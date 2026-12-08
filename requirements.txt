@@ -1,2 +1,4 @@
 sentencepiece>=0.2.0
 opencc-python-reimplemented>=0.1.7
+torch>=2.4
+numpy
