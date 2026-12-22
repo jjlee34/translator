@@ -198,3 +198,85 @@ def greedy_decode(model: Transformer, src: torch.Tensor, max_new_tokens: int | N
     for row in ys[:, 1:].tolist():
         results.append(row[: row.index(EOS)] if EOS in row else row)
     return results
+
+
+@torch.no_grad()
+def beam_search(
+    model: Transformer,
+    src: torch.Tensor,
+    beam_size: int = 5,
+    length_penalty: float = 1.0,
+    no_repeat_ngram: int = 0,
+    max_new_tokens: int | None = None,
+) -> list[list[int]]:
+    """Translate a batch, keeping the `beam_size` best partial translations
+    ("beams") per sentence at every step instead of only the single best.
+
+    Each step, every beam is extended by every vocabulary token; of those
+    beam_size x vocab candidates the beam_size with the highest total
+    log-probability survive. A beam that produces </s> is finished and keeps
+    its score from then on.
+
+    length_penalty: log-probabilities are negative, so every extra token
+    lowers a translation's total and raw scores favour short outputs. The
+    final choice divides each score by length ** length_penalty
+    (0 = no correction, 1 = average log-probability per token).
+
+    no_repeat_ngram: if > 0, forbid any n-gram from appearing twice; a crude
+    but effective fix for loops like "stopped stopped stopped".
+
+    The beams of all sentences are stacked into one (batch * beam) tensor,
+    so the whole batch runs on the GPU at once.
+    """
+    from nmt.data import BOS, EOS
+
+    model.eval()
+    B, k = src.shape[0], beam_size
+    memory, src_mask = model.encode(src)
+    memory = memory.repeat_interleave(k, dim=0)  # (B*k, S, D): one copy per beam
+    src_mask = src_mask.repeat_interleave(k, dim=0)
+    limit = min(max_new_tokens or src.shape[1] * 2 + 10, model.config["max_len"] - 1)
+
+    ys = torch.full((B * k, 1), BOS, dtype=torch.long, device=src.device)
+    # All beams start identical; give all but the first -inf so step one
+    # picks k *different* tokens instead of the same token k times.
+    scores = torch.zeros(B, k, device=src.device)
+    scores[:, 1:] = float("-inf")
+    finished = torch.zeros(B * k, dtype=torch.bool, device=src.device)
+
+    for _ in range(limit):
+        log_probs = model.decode(ys, memory, src_mask)[:, -1].log_softmax(dim=-1)  # (B*k, V)
+
+        if no_repeat_ngram > 0 and ys.shape[1] >= no_repeat_ngram:
+            n = no_repeat_ngram
+            for row, seq in enumerate(ys.tolist()):
+                prefix = seq[-(n - 1):] if n > 1 else []
+                banned = [seq[i + n - 1] for i in range(len(seq) - n + 1) if seq[i : i + n - 1] == prefix]
+                log_probs[row, banned] = float("-inf")
+
+        # A finished beam may only add padding, at no cost, so it survives
+        # with its score unchanged.
+        log_probs[finished] = float("-inf")
+        log_probs[finished, PAD] = 0.0
+
+        V = log_probs.shape[-1]
+        candidates = (scores.view(-1, 1) + log_probs).view(B, k * V)
+        scores, flat_idx = candidates.topk(k, dim=-1)  # best k per sentence
+        beam_idx, token = flat_idx // V, flat_idx % V  # which beam it extends, with which token
+
+        rows = (torch.arange(B, device=src.device)[:, None] * k + beam_idx).view(-1)
+        ys = torch.cat([ys[rows], token.view(-1, 1)], dim=1)
+        finished = finished[rows] | (token.view(-1) == EOS)
+        if finished.all():
+            break
+
+    # Pick each sentence's best beam by length-normalised score.
+    lengths = (ys[:, 1:] != PAD).sum(dim=1).clamp(min=1).float()
+    normalized = scores.view(-1) / lengths.pow(length_penalty)
+    best = normalized.view(B, k).argmax(dim=-1)
+
+    results = []
+    for b, j in enumerate(best.tolist()):
+        seq = [t for t in ys[b * k + j, 1:].tolist() if t != PAD]
+        results.append(seq[: seq.index(EOS)] if EOS in seq else seq)
+    return results

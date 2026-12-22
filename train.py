@@ -12,6 +12,12 @@ Full training on all ~46k pairs, Mandarin -> English:
 Other directions: --direction en-zh, or --direction both for one model that
 translates both ways (selected by the <2en>/<2zh> tag on the source).
 
+Model size: --size small (default, ~7.6M parameters), medium or large. Bigger
+models can learn more but overfit small datasets faster, so they also get
+more dropout and a lower learning rate. Compare sizes with evaluate.py.
+
+    python train.py --direction both --size medium
+
 The best checkpoint (lowest dev loss) is saved to <out-dir>/best.pt; use it
 with translate.py.
 """
@@ -34,6 +40,13 @@ import torch.nn.functional as F
 
 from nmt.data import DIRECTIONS, PAD, Example, collate, load_examples, make_batches
 from nmt.model import Transformer, greedy_decode
+
+# Architecture and the regularisation / learning rate that suit it.
+SIZES = {
+    "small": dict(d_model=256, heads=4, layers=3, d_ff=1024, dropout=0.1, lr=1e-3),
+    "medium": dict(d_model=384, heads=6, layers=4, d_ff=1536, dropout=0.2, lr=7e-4),
+    "large": dict(d_model=512, heads=8, layers=6, d_ff=2048, dropout=0.3, lr=5e-4),
+}
 
 
 def pick_device(name: str) -> torch.device:
@@ -106,17 +119,18 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=Path("data/clean"))
     parser.add_argument("--tokenizer", type=Path, default=Path("models/tokenizer/spm.model"))
     parser.add_argument("--out-dir", type=Path, help="default: models/<direction> (or models/overfit-<direction>)")
-    # Model size. Defaults give ~7M parameters: right for 46k sentence pairs.
-    parser.add_argument("--d-model", type=int, default=256)
-    parser.add_argument("--heads", type=int, default=4)
-    parser.add_argument("--layers", type=int, default=3, help="encoder layers, and the same number of decoder layers")
-    parser.add_argument("--d-ff", type=int, default=1024)
-    parser.add_argument("--dropout", type=float, help="default 0.1 (0 with --overfit)")
+    # Model size: pick a preset, then optionally override single settings.
+    parser.add_argument("--size", choices=SIZES, default="small", help="small ~7.6M, medium ~20M, large ~48M parameters")
+    parser.add_argument("--d-model", type=int, help="width of every vector")
+    parser.add_argument("--heads", type=int, help="attention heads (must divide d-model)")
+    parser.add_argument("--layers", type=int, help="encoder layers, and the same number of decoder layers")
+    parser.add_argument("--d-ff", type=int, help="hidden size of the feed-forward blocks")
+    parser.add_argument("--dropout", type=float, help="default from --size (0 with --overfit)")
     # Training.
     parser.add_argument("--epochs", type=int, help="maximum epochs; default 50 (200 with --overfit)")
     parser.add_argument("--patience", type=int, default=5, help="stop after this many epochs without dev improvement")
     parser.add_argument("--max-tokens", type=int, default=4096, help="tokens per batch (lower it if you run out of memory)")
-    parser.add_argument("--lr", type=float, default=1e-3, help="peak learning rate")
+    parser.add_argument("--lr", type=float, help="peak learning rate (default from --size)")
     parser.add_argument("--warmup", type=int, help="warm-up steps; default 1000 (100 with --overfit)")
     parser.add_argument("--label-smoothing", type=float, help="default 0.1 (0 with --overfit)")
     parser.add_argument("--max-len", type=int, default=128, help="skip pairs longer than this many tokens")
@@ -126,11 +140,14 @@ def main() -> None:
 
     # Memorising needs no regularisation, and a much shorter warm-up.
     overfit = args.overfit is not None
-    args.dropout = args.dropout if args.dropout is not None else (0.0 if overfit else 0.1)
+    for key, value in SIZES[args.size].items():
+        if getattr(args, key) is None:
+            setattr(args, key, 0.0 if (key == "dropout" and overfit) else value)
     args.label_smoothing = args.label_smoothing if args.label_smoothing is not None else (0.0 if overfit else 0.1)
     args.epochs = args.epochs or (200 if overfit else 50)
     args.warmup = args.warmup or (100 if overfit else 1000)
-    args.out_dir = args.out_dir or Path("models") / (f"overfit-{args.direction}" if overfit else args.direction)
+    name = args.direction if args.size == "small" else f"{args.direction}-{args.size}"
+    args.out_dir = args.out_dir or Path("models") / (f"overfit-{name}" if overfit else name)
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -163,7 +180,7 @@ def main() -> None:
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"device: {device} | direction: {args.direction} | train pairs: {len(train):,} | dev pairs: {len(dev):,}")
-    print(f"model: {n_params / 1e6:.1f}M parameters | checkpoints -> {args.out_dir}/")
+    print(f"model: {args.size}, {n_params / 1e6:.1f}M parameters | dropout {args.dropout} | peak lr {args.lr} | checkpoints -> {args.out_dir}/")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     best_dev, bad_epochs, history = float("inf"), 0, []
@@ -212,7 +229,7 @@ def main() -> None:
         print(f"\nOverfit check: {exact:.1%} of the {len(train)} training pairs are reproduced exactly by greedy decoding.")
         print("PASS: the model can learn. Next: python train.py" if exact > 0.9 else "FAIL: a correct model should memorise this; look for a bug.")
     else:
-        print(f"\nBest dev loss {best_dev:.3f} (perplexity {math.exp(best_dev):.2f}). Try it: python translate.py --model {args.out_dir}/best.pt")
+        print(f"\nBest dev loss {best_dev:.3f} (perplexity {math.exp(best_dev):.2f}). Next: python evaluate.py --model {args.out_dir}/best.pt")
 
 
 if __name__ == "__main__":

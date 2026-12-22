@@ -8,8 +8,8 @@ scratch, on a Mac.
 
 1. **Data and tokenizer**: download, clean and split a parallel corpus; train a subword tokenizer. *(done)*
 2. **Transformer from scratch**: build it, overfit ~1,000 pairs to check the code, then train on the full set. *(done)*
-3. Add beam search and measure BLEU and chrF.
-4. Train both directions in one model using `<2en>` / `<2zh>` tags.
+3. **Beam search and evaluation**: BLEU and chrF scores, greedy vs beam. *(done)*
+4. **Both directions and bigger models**: one model for zh→en and en→zh, with size presets. *(done; ready to train)*
 5. Fine-tune a pretrained model (OPUS-MT) and compare.
 
 ## Setup
@@ -132,4 +132,65 @@ Run it with no sentence for interactive mode, and add `--model models/en-zh/best
 - **Size**: 3 encoder and 3 decoder layers, d_model 256, 4 heads, about 7.6M parameters. Bigger models overfit 46k sentence pairs. Try `--layers`, `--d-model` and `--heads` to experiment.
 - **Pre-LayerNorm** instead of the original paper's post-LayerNorm, because it trains more stably.
 - **Tied embeddings**: source embeddings, target embeddings and the output layer share one matrix, which the joint vocabulary makes possible.
-- **Greedy decoding** picks the most likely token at each step. Beam search, coming next, usually does better.
+- **Greedy decoding** picks the most likely token at each step. Beam search (step 3) usually does better.
+
+## Step 3: beam search and evaluation
+
+**Beam search** (`beam_search` in `nmt/model.py`) keeps the 5 best partial translations at each step instead of only the single best, so one bad early word doesn't ruin the sentence. Two settings matter:
+- **Length penalty**: every extra token lowers a translation's total log-probability, so raw scores favour short outputs. The final choice divides by length.
+- **`--no-repeat-ngram 3`** forbids repeating any 3-token sequence, a crude fix for loops like "stopped stopped stopped". It's off by default; try it.
+
+**Evaluation** translates every dev (or test) sentence and scores it with `sacrebleu`:
+
+```bash
+python evaluate.py --model models/zh-en/best.pt
+```
+
+- **BLEU** (0–100): overlap of 1- to 4-word sequences with the reference translation. Strict: a correct synonym scores nothing.
+- **chrF** (0–100): overlap of character sequences. More forgiving, and better suited to Chinese.
+- Every translation is saved to `eval-*.txt` next to the checkpoint so you can read the mistakes.
+
+Experiment on **dev** (the default). Use `--split test` only for final numbers: if you keep tuning against the test set, its score no longer measures performance on unseen data.
+
+Baseline, the small zh→en model on dev:
+
+| Decoding | BLEU | chrF |
+|---|---|---|
+| Greedy | 21.2 | 40.3 |
+| Beam 5 | 22.8 | 41.7 |
+
+`translate.py` now uses beam search by default; `--beam 1` switches back to greedy.
+
+## Step 4: both directions and bigger models
+
+One model can translate both ways: `--direction both` trains on every pair twice, once as zh→en and once as en→zh. The `<2en>` / `<2zh>` tag on the source tells the model which language to produce. Both directions share what they learn, and the model sees twice as many examples.
+
+`--size` picks the model size:
+
+| Size | Layers | d_model | Heads | Parameters | Dropout | Peak LR |
+|---|---|---|---|---|---|---|
+| small (default) | 3 + 3 | 256 | 4 | 7.6M | 0.1 | 1e-3 |
+| medium | 4 + 4 | 384 | 6 | 19.6M | 0.2 | 7e-4 |
+| large | 6 + 6 | 512 | 8 | 48.2M | 0.3 | 5e-4 |
+
+Bigger models get more dropout and a lower learning rate because they overfit small datasets faster and train less stably. Any single setting can still be overridden, for example `--layers 5`.
+
+Train a medium two-way model (about 3–5 minutes per epoch on an M1 Pro, so roughly 1.5–2 hours in total):
+
+```bash
+python train.py --direction both --size medium
+```
+
+Then compare it with the small model, using the same dev set:
+
+```bash
+python evaluate.py --model models/both-medium/best.pt
+```
+
+```bash
+python translate.py --model models/both-medium/best.pt "Where is the train station?"
+```
+
+The large model takes about 9.5 minutes per epoch, roughly 3–4 hours in total; run it overnight with `--size large`.
+
+**Expect diminishing returns.** With only 46k sentence pairs, the large model is likely to overfit and may score no better than medium. That's a useful result in itself: past a certain size, more data helps more than more parameters.
