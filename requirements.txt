@@ -3,3 +3,6 @@ opencc-python-reimplemented>=0.1.7
 torch>=2.4
 numpy
 sacrebleu
+unbabel-comet
+# COMET depends on an old torchmetrics that still imports pkg_resources
+setuptools<81

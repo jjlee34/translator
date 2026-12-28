@@ -10,7 +10,8 @@ scratch, on a Mac.
 2. **Transformer from scratch**: build it, overfit ~1,000 pairs to check the code, then train on the full set. *(done)*
 3. **Beam search and evaluation**: BLEU and chrF scores, greedy vs beam. *(done)*
 4. **Both directions and bigger models**: one model for zh→en and en→zh, with size presets. *(done; ready to train)*
-5. Fine-tune a pretrained model (OPUS-MT) and compare.
+5. **More data and better metrics**: 12× more training data, the WMT22 benchmark and COMET. *(ready to train)*
+6. Fine-tune a pretrained model (OPUS-MT) and compare.
 
 ## Setup
 
@@ -46,7 +47,7 @@ python prep/train_tokenizer.py
 
 | Script | Output | What it does |
 |---|---|---|
-| `prep/download.py` | `data/raw/` | Downloads the Tatoeba Mandarin–English corpus from OPUS (~50k sentence pairs). |
+| `prep/download.py` | `data/raw/tatoeba.{zh,en}` | Downloads the Tatoeba Mandarin–English corpus from OPUS (~50k sentence pairs). |
 | `prep/clean.py` | `data/clean/{train,dev,test}.{zh,en}`, `stats.json` | Normalises the text, drops bad pairs and splits the data. |
 | `prep/train_tokenizer.py` | `models/tokenizer/spm.model` | Trains a joint 8k-piece SentencePiece BPE tokenizer and reports how it performs on dev. |
 
@@ -194,3 +195,83 @@ python translate.py --model models/both-medium/best.pt "Where is the train stati
 The large model takes about 9.5 minutes per epoch, roughly 3–4 hours in total; run it overnight with `--size large`.
 
 **Expect diminishing returns.** With only 46k sentence pairs, the large model is likely to overfit and may score no better than medium. That's a useful result in itself: past a certain size, more data helps more than more parameters.
+
+## Step 5: more data and better metrics
+
+Tatoeba alone tops out quickly, and a model trained only on its short sentences fails on real-world text. Scored on the WMT22 benchmark, the medium two-way model gets **1.9 BLEU** zh→en (26.4 on Tatoeba dev) and **5.1 BLEU** en→zh.
+
+### 1. Get the data (about 600 MB of downloads, then a minute of processing)
+
+```bash
+python prep/download.py --corpus all-extra
+```
+
+```bash
+python prep/download_benchmark.py
+```
+
+```bash
+python prep/build_expanded.py
+```
+
+```bash
+python prep/train_tokenizer.py --data-dir data/expanded --out-dir models/tokenizer-expanded --vocab-size 16000
+```
+
+| Corpus | Kind of text | Pairs kept |
+|---|---|---|
+| Tatoeba | Short everyday sentences | 46,562 |
+| News-Commentary | Opinion pieces on world news: formal, long | 82,223 |
+| TED2013 | TED talk transcripts: spoken but well-formed | 147,919 |
+| OpenSubtitles (random sample) | Film and TV dialogue: conversational, noisy | 300,000 |
+| **Total** | | **576,704** (12.4× Tatoeba) |
+
+What `prep/build_expanded.py` does beyond the original cleaning:
+- **Leak removal.** Any extra pair whose sentence also appears in Tatoeba dev/test or in WMT22 is dropped: 9,104 subtitle pairs and 596 TED pairs. Without this, the model would be tested on sentences it trained on.
+- **Alignment checks for long sentences.** In clean Tatoeba pairs with 20+ Chinese characters, 99% have English 1.75–5.35× as long. News-Commentary has a tail of pairs where one side has an extra sentence, so long pairs outside 1.6–6× are dropped.
+- **Subtitle clean-up.** Dialogue dashes, formatting tags like `{\an8}`, invisible text-direction marks and song lyrics are removed.
+- **Same dev and test.** They are copied unchanged from Tatoeba, so old and new models are compared on the same sentences.
+
+The new tokenizer has 16k pieces instead of 8k and goes in its own folder, so existing models keep working. On WMT22 Chinese it needs 15% fewer tokens per sentence, and the share of characters it has to break into raw bytes halves (5.3% → 2.8%).
+
+### 2. Train (overnight)
+
+```bash
+caffeinate -i python train.py --direction both --size medium --data expanded --patience 2 --epochs 12
+```
+
+- Each epoch takes about **64 minutes** on an M1 Pro (6,786 batches), so plan on 8–12 hours. The model is saved to `models/both-medium-expanded/`; your Tatoeba-only models are untouched.
+- `caffeinate -i` stops the Mac from sleeping while the command runs. Keep it plugged in with the lid open.
+- `--patience 2`: with this much data each epoch is a big step, so stop after 2 epochs without improvement instead of 5.
+- **If it gets interrupted**, run the same command again with `--resume` added. The full training state is saved to `last.pt` after every epoch, so at most one epoch is lost.
+
+The large model would take roughly twice as long per epoch, which isn't practical on a laptop for this much data.
+
+### 3. Compare old and new
+
+```bash
+python evaluate.py --model models/both-medium-expanded/best.pt --split wmt22 --comet
+```
+
+```bash
+python evaluate.py --model models/both-medium-expanded/best.pt --comet
+```
+
+Every score is appended to `models/scores.jsonl`, so before-and-after numbers are kept in one place. WMT22 sentences are long, so translating them takes about 15 minutes; COMET adds about 20 seconds per 1,500 sentences.
+
+### Metrics: what Google and WMT use
+
+| Metric | How it works | Used by |
+|---|---|---|
+| **BLEU** | Counts word sequences shared with a reference translation. | Everyone, for historical comparison. Correlates poorly with human judgement at high quality. |
+| **chrF** | The same with character sequences. | WMT, as a cheap secondary metric. |
+| **COMET** (`--comet`) | A neural network that reads the source, the translation and the reference, trained to predict human quality ratings. | WMT's main automatic metrics are neural ones like this. |
+| **MetricX** | Google's neural metric, the same idea as COMET, built on Google's mT5 model. | Google; a top performer in WMT metric evaluations. Over 1B parameters and no ready-made package, so this project uses COMET. |
+| **BLEURT** | Google's earlier neural metric. | Google, before MetricX. |
+| **Human evaluation (MQM)** | Trained translators mark every error by type and severity. | The final word at Google and WMT. |
+
+COMET (`Unbabel/wmt22-comet-da`) gives roughly 0–100 here; very good systems score in the mid-80s. The medium Tatoeba model scores 76.8 (zh→en) and 78.1 (en→zh) on Tatoeba dev. The first `--comet` run downloads a 2.3 GB model, and scoring needs about 5 GB of memory, so evaluate.py unloads the translator before loading COMET.
+
+### Why the evaluation got memory-safe batching
+
+The first WMT22 run used fixed batches of 64 sentences × 5 beams with sentences up to 128 tokens. Attention memory grows with the square of the length, the Mac's GPU shares its 16 GB of RAM, and the run filled 35 GB of swap and stalled for hours. `evaluate.py` now caps sentences × beams × length per batch (`--max-batch-tokens`) and frees GPU memory after each batch, which keeps peak memory around 400 MB.

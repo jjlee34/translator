@@ -41,7 +41,7 @@ CJK_RE = re.compile(f"[{CJK}]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 # Vowels with tone marks only appear in pinyin, never in English.
 PINYIN_RE = re.compile("[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]")
-INVISIBLE_RE = re.compile("[​-‏­⁠﻿︀-️]")
+INVISIBLE_RE = re.compile("[\u200b-\u200f\u00ad\u2060\ufeff\ufe00-\ufe0f\u202a-\u202e\u2066-\u2069]")  # zero-width, soft hyphen, variation selectors, text-direction marks
 # A space with a Chinese character or full-width punctuation on either side.
 ZH_SPACE_RE = re.compile(f"(?<=[{CJK}　-〿＀-￯“”‘’])\\s+|\\s+(?=[{CJK}　-〿＀-￯“”‘’])")
 HALF_TO_FULL = str.maketrans({",": "，", "!": "！", "?": "？", ":": "：", ";": "；", "(": "（", ")": "）"})
@@ -132,8 +132,8 @@ def write_split(out_dir: Path, name: str, pairs: list[tuple[str, str]]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--zh", type=Path, default=Path("data/raw/Tatoeba.cmn-en.cmn"))
-    parser.add_argument("--en", type=Path, default=Path("data/raw/Tatoeba.cmn-en.en"))
+    parser.add_argument("--zh", type=Path, default=Path("data/raw/tatoeba.zh"))
+    parser.add_argument("--en", type=Path, default=Path("data/raw/tatoeba.en"))
     parser.add_argument("--out-dir", type=Path, default=Path("data/clean"))
     parser.add_argument("--max-zh-chars", type=int, default=100)
     parser.add_argument("--max-en-chars", type=int, default=300)

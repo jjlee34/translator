@@ -12,6 +12,12 @@ Full training on all ~46k pairs, Mandarin -> English:
 Other directions: --direction en-zh, or --direction both for one model that
 translates both ways (selected by the <2en>/<2zh> tag on the source).
 
+More data: --data expanded trains on ~577k pairs (prep/build_expanded.py)
+instead of Tatoeba's 46k, with its own 16k tokenizer. Epochs take much
+longer, so a smaller --patience is sensible:
+
+    python train.py --direction both --size medium --data expanded --patience 3
+
 Model size: --size small (default, ~7.6M parameters), medium or large. Bigger
 models can learn more but overfit small datasets faster, so they also get
 more dropout and a lower learning rate. Compare sizes with evaluate.py.
@@ -41,6 +47,12 @@ import torch.nn.functional as F
 from nmt.data import DIRECTIONS, PAD, Example, collate, load_examples, make_batches
 from nmt.model import Transformer, greedy_decode
 
+# Each training set goes with the tokenizer trained on it.
+DATASETS = {
+    "tatoeba": (Path("data/clean"), Path("models/tokenizer/spm.model")),
+    "expanded": (Path("data/expanded"), Path("models/tokenizer-expanded/spm.model")),
+}
+
 # Architecture and the regularisation / learning rate that suit it.
 SIZES = {
     "small": dict(d_model=256, heads=4, layers=3, d_ff=1024, dropout=0.1, lr=1e-3),
@@ -69,14 +81,14 @@ def learning_rate(step: int, peak: float, warmup: int) -> float:
     return peak * min(step / warmup, math.sqrt(warmup / step))
 
 
-def run_epoch(model, examples, batches, device, label_smoothing, optimizer=None, schedule=None, clip=1.0):
+def run_epoch(model, examples, batches, device, label_smoothing, optimizer=None, schedule=None, clip=1.0, empty_cache_every=50):
     """One pass over `batches`. Trains if an optimizer is given, otherwise just
     evaluates. Returns (loss per target token, next-token accuracy)."""
     training = optimizer is not None
     model.train(training)
     total_loss, total_correct, total_tokens = 0.0, 0, 0
     with torch.set_grad_enabled(training):
-        for indices in batches:
+        for batch_no, indices in enumerate(batches, 1):
             src, tgt = (t.to(device) for t in collate(examples, indices))
             tgt_in, labels = tgt[:, :-1], tgt[:, 1:]  # teacher forcing: predict token t+1 from tokens <= t
             logits = model(src, tgt_in)
@@ -100,6 +112,12 @@ def run_epoch(model, examples, batches, device, label_smoothing, optimizer=None,
             total_loss += loss.item()
             total_correct += ((logits.argmax(-1) == labels) & (labels != PAD)).sum().item()
             total_tokens += n_tokens
+            del logits, loss  # free this batch's tensors before the next forward pass
+            # Every batch has a different shape, and on Apple GPUs PyTorch keeps a cached
+            # memory block per shape without reusing it. Without this, the cache grows by
+            # about 1 GB per 50 batches until training runs out of memory.
+            if device.type == "mps" and batch_no % empty_cache_every == 0:
+                torch.mps.empty_cache()
     return total_loss / total_tokens, total_correct / total_tokens
 
 
@@ -116,8 +134,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--direction", choices=DIRECTIONS, default="zh-en")
     parser.add_argument("--overfit", type=int, metavar="N", help="sanity check: train and evaluate on the first N training pairs only")
-    parser.add_argument("--data-dir", type=Path, default=Path("data/clean"))
-    parser.add_argument("--tokenizer", type=Path, default=Path("models/tokenizer/spm.model"))
+    parser.add_argument("--data", choices=DATASETS, default="tatoeba", help="training set; also picks the matching tokenizer")
+    parser.add_argument("--data-dir", type=Path, help="override the --data folder")
+    parser.add_argument("--tokenizer", type=Path, help="override the --data tokenizer")
     parser.add_argument("--out-dir", type=Path, help="default: models/<direction> (or models/overfit-<direction>)")
     # Model size: pick a preset, then optionally override single settings.
     parser.add_argument("--size", choices=SIZES, default="small", help="small ~7.6M, medium ~20M, large ~48M parameters")
@@ -135,6 +154,7 @@ def main() -> None:
     parser.add_argument("--label-smoothing", type=float, help="default 0.1 (0 with --overfit)")
     parser.add_argument("--max-len", type=int, default=128, help="skip pairs longer than this many tokens")
     parser.add_argument("--device", default="auto", help="auto, mps, cuda or cpu")
+    parser.add_argument("--resume", action="store_true", help="continue from <out-dir>/last.pt after an interruption")
     parser.add_argument("--seed", type=int, default=1234)
     args = parser.parse_args()
 
@@ -146,7 +166,12 @@ def main() -> None:
     args.label_smoothing = args.label_smoothing if args.label_smoothing is not None else (0.0 if overfit else 0.1)
     args.epochs = args.epochs or (200 if overfit else 50)
     args.warmup = args.warmup or (100 if overfit else 1000)
+    args.data_dir = args.data_dir or DATASETS[args.data][0]
+    args.tokenizer = args.tokenizer or DATASETS[args.data][1]
+    # e.g. models/both-medium, or models/both-medium-expanded for the bigger data set.
     name = args.direction if args.size == "small" else f"{args.direction}-{args.size}"
+    if args.data != "tatoeba":
+        name += f"-{args.data}"
     args.out_dir = args.out_dir or Path("models") / (f"overfit-{name}" if overfit else name)
 
     random.seed(args.seed)
@@ -183,8 +208,20 @@ def main() -> None:
     print(f"model: {args.size}, {n_params / 1e6:.1f}M parameters | dropout {args.dropout} | peak lr {args.lr} | checkpoints -> {args.out_dir}/")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    best_dev, bad_epochs, history = float("inf"), 0, []
-    for epoch in range(1, args.epochs + 1):
+    best_dev, bad_epochs, history, first_epoch = float("inf"), 0, [], 1
+    last_path = args.out_dir / "last.pt"
+    if args.resume:
+        if not last_path.exists():
+            raise SystemExit(f"--resume: {last_path} not found")
+        state = torch.load(last_path, map_location="cpu")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        step, best_dev, bad_epochs, history = state["step"], state["best_dev"], state["bad_epochs"], state["history"]
+        first_epoch = state["epoch"] + 1
+        rng.setstate(state["rng"])
+        print(f"resumed from {last_path}: continuing at epoch {first_epoch} (step {step}, best dev loss {best_dev:.3f})")
+
+    for epoch in range(first_epoch, args.epochs + 1):
         start = time.time()
         train_batches = make_batches(train, args.max_tokens, rng)
         train_loss, train_acc = run_epoch(model, train, train_batches, device, args.label_smoothing, optimizer, schedule)
@@ -208,6 +245,17 @@ def main() -> None:
             )
         else:
             bad_epochs += 1
+
+        # Everything needed to continue exactly here, saved every epoch.
+        # Written to a temporary file first so a crash mid-save can't corrupt it.
+        torch.save(
+            {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "config": model.config, "direction": args.direction,
+             "tokenizer": str(args.tokenizer), "epoch": epoch, "step": step, "best_dev": best_dev, "bad_epochs": bad_epochs,
+             "history": history, "rng": rng.getstate()},
+            last_path.with_suffix(".tmp"),
+        )
+        last_path.with_suffix(".tmp").replace(last_path)
+        (args.out_dir / "history.json").write_text(json.dumps(history, indent=2))
 
         # Show a few translations every few epochs to see quality change.
         if epoch == 1 or epoch % (20 if overfit else 5) == 0 or (not overfit and bad_epochs >= args.patience):

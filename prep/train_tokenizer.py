@@ -16,6 +16,11 @@ Output: models/tokenizer/spm.model (used by the model) and spm.vocab
 (human-readable list of pieces with scores).
 
 Usage:  python prep/train_tokenizer.py [--vocab-size 8000]
+
+For the expanded data set (step 5), use a bigger vocabulary and a separate
+folder, so models trained on the old tokenizer keep working:
+
+    python prep/train_tokenizer.py --data-dir data/expanded --out-dir models/tokenizer-expanded --vocab-size 16000
 """
 
 import argparse
@@ -64,6 +69,10 @@ def main() -> None:
         user_defined_symbols=LANG_TAGS,
         # Keep digits as separate pieces so numbers generalise.
         split_digits=True,
+        # Learn from a random 2M-line sample; enough for a stable vocabulary
+        # and much faster than reading every line of a large corpus.
+        input_sentence_size=2_000_000,
+        shuffle_input_sentence=True,
         minloglevel=2,
     )
     Path(corpus).unlink()
