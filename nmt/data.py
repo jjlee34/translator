@@ -48,9 +48,36 @@ def load_examples(
     limit: int | None = None,
 ) -> list[Example]:
     texts = {lang: (data_dir / f"{split}.{lang}").read_text(encoding="utf-8").splitlines()[:limit] for lang in ("zh", "en")}
+    pairs = {(s, t): list(zip(texts[s], texts[t])) for s, t in DIRECTIONS[direction]}
+    return encode_pairs(sp, pairs, max_len)
+
+
+def load_benchmark_examples(
+    sp: spm.SentencePieceProcessor,
+    benchmark_dir: Path,
+    name: str,
+    direction: str,
+    max_len: int,
+    normalize: dict,
+) -> list[Example]:
+    """Load a WMT test set (e.g. "wmt21") as examples.
+
+    Unlike our own splits, WMT has a separate set per direction, each with
+    sources originally written in that language. Both sides are normalised
+    like the training data, because dev loss compares the model's predictions
+    with the reference token by token.
+    """
+    pairs = {}
+    for s, t in DIRECTIONS[direction]:
+        read = lambda lang: (benchmark_dir / f"{name}.{s}-{t}.{lang}").read_text(encoding="utf-8").splitlines()
+        pairs[(s, t)] = [(normalize[s](a), normalize[t](b)) for a, b in zip(read(s), read(t))]
+    return encode_pairs(sp, pairs, max_len)
+
+
+def encode_pairs(sp: spm.SentencePieceProcessor, pairs: dict, max_len: int) -> list[Example]:
     examples = []
-    for src_lang, tgt_lang in DIRECTIONS[direction]:
-        for src_text, tgt_text in zip(texts[src_lang], texts[tgt_lang]):
+    for (src_lang, tgt_lang), texts in pairs.items():
+        for src_text, tgt_text in texts:
             src = encode_source(sp, src_text, tgt_lang)
             tgt = [BOS] + sp.encode(tgt_text) + [EOS]
             # Skip rather than truncate: a cut-off target teaches the model to

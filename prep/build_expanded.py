@@ -11,7 +11,7 @@ What changes compared with prep/clean.py:
 - Dev and test stay exactly the Tatoeba ones from data/clean, so scores
   before and after expanding the data are directly comparable.
 - Leak removal. Any extra pair whose Chinese or English sentence also
-  appears in Tatoeba dev/test or in the WMT22 benchmark is dropped.
+  appears in Tatoeba dev/test or in the WMT21/WMT22 benchmarks is dropped.
   Subtitles in particular contain many short everyday sentences such as
   "你好吗？", and training on a test sentence inflates the score.
 - Stricter filters for noisier data. Subtitles are aligned automatically
@@ -102,7 +102,7 @@ def main() -> None:
     for split in ("dev", "test"):
         protected_zh.update(map(zh_key, (args.base_dir / f"{split}.zh").read_text(encoding="utf-8").splitlines()))
         protected_en.update(map(en_key, (args.base_dir / f"{split}.en").read_text(encoding="utf-8").splitlines()))
-    for path in sorted(args.benchmark_dir.glob("wmt22.*.*")):
+    for path in sorted(args.benchmark_dir.glob("wmt2[12].*.*")):
         lines = path.read_text(encoding="utf-8").splitlines()
         if path.suffix == ".zh":
             protected_zh.update(zh_key(normalize_zh(x)) for x in lines)
@@ -110,7 +110,7 @@ def main() -> None:
             protected_en.update(en_key(normalize_en(x)) for x in lines)
     protected_zh.discard("")
     protected_en.discard("")
-    print(f"protected sentences (dev, test, WMT22): {len(protected_zh):,} zh, {len(protected_en):,} en")
+    print(f"protected sentences (dev, test, WMT21, WMT22): {len(protected_zh):,} zh, {len(protected_en):,} en")
 
     base_zh = (args.base_dir / "train.zh").read_text(encoding="utf-8").splitlines()
     base_en = (args.base_dir / "train.en").read_text(encoding="utf-8").splitlines()

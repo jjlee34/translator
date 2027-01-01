@@ -1,8 +1,10 @@
 """Translate with a trained checkpoint.
 
-    python translate.py "我就是不能说不。"
-    python translate.py --model models/en-zh/best.pt "I just couldn't say no."
-    python translate.py --model models/both-medium/best.pt "Where is the station?"
+    python translate.py --model models/both-medium-expanded/best.pt "I just couldn't say no."
+    python translate.py --model models/both-medium-expanded/best.pt "我就是不能说不。"
+    python translate.py "我就是不能说不。"   # default: the first small zh->en model
+
+A "both" model translates either way; the direction comes from the input.
     python translate.py            # interactive: type sentences, Ctrl-D to quit
     python translate.py --beam 1 "我喜欢喝茶。"   # greedy decoding, for comparison
 
@@ -19,8 +21,13 @@ import re
 import sys
 from pathlib import Path
 
-import sentencepiece as spm
-import torch
+try:
+    import sentencepiece as spm
+    import torch
+except ModuleNotFoundError as e:
+    # Usually means the project's virtual environment isn't active, so
+    # `python` is another install (e.g. Anaconda) without these packages.
+    raise SystemExit(f"{e}.\nThis project's packages are installed in .venv. Activate it first:\n  source .venv/bin/activate")
 
 from nmt.data import DIRECTIONS, encode_source
 from nmt.model import Transformer, beam_search, greedy_decode

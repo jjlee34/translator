@@ -18,6 +18,12 @@ longer, so a smaller --patience is sensible:
 
     python train.py --direction both --size medium --data expanded --patience 3
 
+Dev set (--dev): the set whose loss picks the best checkpoint and decides
+early stopping. With --data expanded it defaults to WMT21, an earlier year of
+the WMT benchmark: the same kinds of real-world text as the WMT22 test set,
+but never used for scoring. Tatoeba dev is still the default for --data
+tatoeba, and evaluate.py scores both. Run prep/download_benchmark.py first.
+
 Model size: --size small (default, ~7.6M parameters), medium or large. Bigger
 models can learn more but overfit small datasets faster, so they also get
 more dropout and a lower learning rate. Compare sizes with evaluate.py.
@@ -40,11 +46,17 @@ import random
 import time
 from pathlib import Path
 
-import sentencepiece as spm
-import torch
-import torch.nn.functional as F
+try:
+    import sentencepiece as spm
+    import torch
+    import torch.nn.functional as F
+except ModuleNotFoundError as e:
+    # Usually means the project's virtual environment isn't active, so
+    # `python` is another install (e.g. Anaconda) without these packages.
+    raise SystemExit(f"{e}.\nThis project's packages are installed in .venv. Activate it first:\n  source .venv/bin/activate")
 
-from nmt.data import DIRECTIONS, PAD, Example, collate, load_examples, make_batches
+from nmt.data import DIRECTIONS, PAD, Example, collate, load_benchmark_examples, load_examples, make_batches
+from prep.clean import normalize_en, normalize_zh
 from nmt.model import Transformer, greedy_decode
 
 # Each training set goes with the tokenizer trained on it.
@@ -52,6 +64,7 @@ DATASETS = {
     "tatoeba": (Path("data/clean"), Path("models/tokenizer/spm.model")),
     "expanded": (Path("data/expanded"), Path("models/tokenizer-expanded/spm.model")),
 }
+BENCHMARK_DIR = Path("data/benchmark")
 
 # Architecture and the regularisation / learning rate that suit it.
 SIZES = {
@@ -137,6 +150,7 @@ def main() -> None:
     parser.add_argument("--data", choices=DATASETS, default="tatoeba", help="training set; also picks the matching tokenizer")
     parser.add_argument("--data-dir", type=Path, help="override the --data folder")
     parser.add_argument("--tokenizer", type=Path, help="override the --data tokenizer")
+    parser.add_argument("--dev", choices=["tatoeba", "wmt21"], help="dev set for checkpoint selection and early stopping (default: wmt21 with --data expanded, else tatoeba)")
     parser.add_argument("--out-dir", type=Path, help="default: models/<direction> (or models/overfit-<direction>)")
     # Model size: pick a preset, then optionally override single settings.
     parser.add_argument("--size", choices=SIZES, default="small", help="small ~7.6M, medium ~20M, large ~48M parameters")
@@ -168,6 +182,7 @@ def main() -> None:
     args.warmup = args.warmup or (100 if overfit else 1000)
     args.data_dir = args.data_dir or DATASETS[args.data][0]
     args.tokenizer = args.tokenizer or DATASETS[args.data][1]
+    args.dev = args.dev or ("wmt21" if args.data == "expanded" else "tatoeba")
     # e.g. models/both-medium, or models/both-medium-expanded for the bigger data set.
     name = args.direction if args.size == "small" else f"{args.direction}-{args.size}"
     if args.data != "tatoeba":
@@ -182,7 +197,13 @@ def main() -> None:
 
     train = load_examples(sp, args.data_dir, "train", args.direction, args.max_len, limit=args.overfit)
     # In overfit mode we measure memorisation, so "dev" is the training set itself.
-    dev = train if overfit else load_examples(sp, args.data_dir, "dev", args.direction, args.max_len)
+    if overfit:
+        dev = train
+    elif args.dev == "tatoeba":
+        dev = load_examples(sp, args.data_dir, "dev", args.direction, args.max_len)
+    else:
+        normalize = {"zh": normalize_zh, "en": normalize_en}
+        dev = load_benchmark_examples(sp, BENCHMARK_DIR, args.dev, args.direction, args.max_len, normalize)
     dev_batches = make_batches(dev, args.max_tokens)
     samples = dev[:: max(1, len(dev) // 4)][:4]
 
@@ -204,7 +225,7 @@ def main() -> None:
         return learning_rate(step, args.lr, args.warmup)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"device: {device} | direction: {args.direction} | train pairs: {len(train):,} | dev pairs: {len(dev):,}")
+    print(f"device: {device} | direction: {args.direction} | train pairs: {len(train):,} | dev: {'train set' if overfit else args.dev}, {len(dev):,} pairs")
     print(f"model: {args.size}, {n_params / 1e6:.1f}M parameters | dropout {args.dropout} | peak lr {args.lr} | checkpoints -> {args.out_dir}/")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -220,6 +241,11 @@ def main() -> None:
         first_epoch = state["epoch"] + 1
         rng.setstate(state["rng"])
         print(f"resumed from {last_path}: continuing at epoch {first_epoch} (step {step}, best dev loss {best_dev:.3f})")
+        if state.get("dev", "tatoeba") != args.dev:
+            # Losses on different dev sets aren't comparable, so start the
+            # best-checkpoint and early-stopping bookkeeping afresh.
+            print(f"dev set changed from {state.get('dev', 'tatoeba')} to {args.dev}: best.pt will be replaced by the next epoch")
+            best_dev, bad_epochs = float("inf"), 0
 
     for epoch in range(first_epoch, args.epochs + 1):
         start = time.time()
@@ -235,12 +261,12 @@ def main() -> None:
             f"dev loss {dev_loss:.3f} ppl {math.exp(dev_loss):6.2f} acc {dev_acc:.1%} | "
             f"lr {optimizer.param_groups[0]['lr']:.2e} | {elapsed:.0f}s{' *' if improved else ''}"
         )
-        history.append(dict(epoch=epoch, step=step, train_loss=train_loss, dev_loss=dev_loss, dev_acc=dev_acc, seconds=elapsed))
+        history.append(dict(epoch=epoch, step=step, train_loss=train_loss, dev=args.dev, dev_loss=dev_loss, dev_acc=dev_acc, seconds=elapsed))
 
         if improved:
             best_dev, bad_epochs = dev_loss, 0
             torch.save(
-                {"model": model.state_dict(), "config": model.config, "direction": args.direction, "tokenizer": str(args.tokenizer), "epoch": epoch, "dev_loss": dev_loss},
+                {"model": model.state_dict(), "config": model.config, "direction": args.direction, "tokenizer": str(args.tokenizer), "epoch": epoch, "dev": args.dev, "dev_loss": dev_loss},
                 args.out_dir / "best.pt",
             )
         else:
@@ -250,7 +276,7 @@ def main() -> None:
         # Written to a temporary file first so a crash mid-save can't corrupt it.
         torch.save(
             {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "config": model.config, "direction": args.direction,
-             "tokenizer": str(args.tokenizer), "epoch": epoch, "step": step, "best_dev": best_dev, "bad_epochs": bad_epochs,
+             "tokenizer": str(args.tokenizer), "epoch": epoch, "step": step, "dev": args.dev, "best_dev": best_dev, "bad_epochs": bad_epochs,
              "history": history, "rng": rng.getstate()},
             last_path.with_suffix(".tmp"),
         )
@@ -276,8 +302,10 @@ def main() -> None:
         exact = sum(out == ex.tgt_text for out, ex in zip(outputs, train)) / len(train)
         print(f"\nOverfit check: {exact:.1%} of the {len(train)} training pairs are reproduced exactly by greedy decoding.")
         print("PASS: the model can learn. Next: python train.py" if exact > 0.9 else "FAIL: a correct model should memorise this; look for a bug.")
+    elif math.isinf(best_dev):
+        print(f"\nNo epochs left to run (already at epoch {first_epoch - 1}); raise --epochs to train further.")
     else:
-        print(f"\nBest dev loss {best_dev:.3f} (perplexity {math.exp(best_dev):.2f}). Next: python evaluate.py --model {args.out_dir}/best.pt")
+        print(f"\nBest dev loss on {args.dev}: {best_dev:.3f} (perplexity {math.exp(best_dev):.2f}). Next: python evaluate.py --model {args.out_dir}/best.pt")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@ Splits:
          beam size or compare model sizes.
   test   Tatoeba test. Only for final numbers: if you keep tuning against
          test, its score stops meaning "unseen data".
+  wmt21  The WMT21 benchmark: the dev set for models trained with
+         --data expanded (train.py --dev wmt21). Same kinds of text as WMT22.
   wmt22  The WMT22 benchmark (prep/download_benchmark.py): independent,
          professionally translated, and much harder than Tatoeba. This is the
          kind of test set research papers and companies report on.
@@ -42,9 +44,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import sacrebleu
-import sentencepiece as spm
-import torch
+try:
+    import sacrebleu
+    import sentencepiece as spm
+    import torch
+except ModuleNotFoundError as e:
+    # Usually means the project's virtual environment isn't active, so
+    # `python` is another install (e.g. Anaconda) without these packages.
+    raise SystemExit(f"{e}.\nThis project's packages are installed in .venv. Activate it first:\n  source .venv/bin/activate")
 
 from nmt.data import DIRECTIONS, Example, collate, encode_source
 from nmt.model import Transformer, beam_search, greedy_decode
@@ -55,9 +62,9 @@ COMET_MODEL = "Unbabel/wmt22-comet-da"
 
 
 def load_eval_set(sp, split: str, data_dir: Path, benchmark_dir: Path, src_lang: str, tgt_lang: str, max_src_len: int) -> list[Example]:
-    if split == "wmt22":
-        src_path = benchmark_dir / f"wmt22.{src_lang}-{tgt_lang}.{src_lang}"
-        ref_path = benchmark_dir / f"wmt22.{src_lang}-{tgt_lang}.{tgt_lang}"
+    if split.startswith("wmt"):
+        src_path = benchmark_dir / f"{split}.{src_lang}-{tgt_lang}.{src_lang}"
+        ref_path = benchmark_dir / f"{split}.{src_lang}-{tgt_lang}.{tgt_lang}"
         if not src_path.exists():
             raise SystemExit(f"{src_path} not found. Run: python prep/download_benchmark.py")
         sources = src_path.read_text(encoding="utf-8").splitlines()
@@ -134,7 +141,7 @@ def comet_score(comet, examples: list[Example], hyps: list[str]) -> float:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", type=Path, default=Path("models/zh-en/best.pt"))
-    parser.add_argument("--split", choices=["dev", "test", "wmt22"], default="dev")
+    parser.add_argument("--split", choices=["dev", "test", "wmt21", "wmt22"], default="dev")
     parser.add_argument("--data-dir", type=Path, default=Path("data/clean"))
     parser.add_argument("--benchmark-dir", type=Path, default=Path("data/benchmark"))
     parser.add_argument("--comet", action="store_true", help="also compute COMET (slower; downloads a 2.3 GB model once)")
